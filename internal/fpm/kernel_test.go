@@ -98,8 +98,8 @@ func captureStdout(t *testing.T, fn func() int) (string, int) {
 func fakeKernelTree(t *testing.T, versions ...string) string {
 	t.Helper()
 	root := t.TempDir()
-	boot, modules, hooks := filepath.Join(root, "boot"), filepath.Join(root, "modules"), filepath.Join(root, "kernel.d")
-	for _, dir := range []string{boot, modules, hooks} {
+	boot, modules := filepath.Join(root, "boot"), filepath.Join(root, "modules")
+	for _, dir := range []string{boot, modules} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -114,9 +114,9 @@ func fakeKernelTree(t *testing.T, versions ...string) string {
 			t.Fatal(err)
 		}
 	}
-	oldBoot, oldModules, oldHooks := kernelBootDir, kernelModulesDir, kernelHooksDir
-	kernelBootDir, kernelModulesDir, kernelHooksDir = boot, modules, hooks
-	t.Cleanup(func() { kernelBootDir, kernelModulesDir, kernelHooksDir = oldBoot, oldModules, oldHooks })
+	oldBoot, oldModules := kernelBootDir, kernelModulesDir
+	kernelBootDir, kernelModulesDir = boot, modules
+	t.Cleanup(func() { kernelBootDir, kernelModulesDir = oldBoot, oldModules })
 	return root
 }
 
@@ -160,15 +160,17 @@ func TestListKernelEntriesWithoutVkpurge(t *testing.T) {
 }
 
 func TestPlutoKernelsStream(t *testing.T) {
-	fakeKernelTree(t, "6.1.90_1", "6.6.30_1")
-	fakeKernelTools(t, "6.6.30_1")
+	fakeKernelTree(t, "6.1.90_1", "6.4.9_1", "6.6.30_1")
+	tools := fakeKernelTools(t, "6.6.30_1")
+	fakeExecutable(t, tools, "vkpurge", `[ "$1" = list ] && { echo 6.1.90_1; exit 0; }
+exit 2`)
 	out, code := captureStdout(t, func() int { return runPluto([]string{"v2", "kernels"}) })
 	if code != 0 {
 		t.Fatalf("kernels returned %d: %s", code, out)
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if len(lines) != 3 {
-		t.Fatalf("want 2 results + done, got %d lines: %s", len(lines), out)
+		t.Fatalf("want managed leftover + running kernel + done, got %d lines: %s", len(lines), out)
 	}
 	var first, done struct {
 		Signal  string         `json:"signal"`
@@ -182,6 +184,9 @@ func TestPlutoKernelsStream(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[2]), &done); err != nil || done.Signal != "kernels.done" ||
 		done.Payload["count"] != float64(2) || done.Payload["running"] != "6.6.30_1" {
 		t.Fatalf("bad done record: %s (%v)", lines[2], err)
+	}
+	if strings.Contains(out, "6.4.9_1") {
+		t.Fatalf("PLUTO must not expose a kernel absent from vkpurge list: %s", out)
 	}
 	if !strings.Contains(lines[1], `"running":true`) || !strings.Contains(lines[1], `"removable":false`) ||
 		!strings.Contains(lines[1], `"package":"linux6.6"`) {
@@ -203,33 +208,102 @@ func TestPlutoKernelsRejectsArgsAndMissingDirs(t *testing.T) {
 	}
 }
 
-func TestRemoveKernelsNativeAndPackage(t *testing.T) {
+func TestRemoveKernelsOnlyThroughVkpurge(t *testing.T) {
 	root := fakeKernelTree(t, "6.1.90_1", "6.6.30_1", "6.12.1_1")
 	tools := fakeKernelTools(t, "6.12.1_1")
-	hookLog := filepath.Join(root, "hooks.log")
-	fakeExecutable(t, filepath.Join(kernelHooksDir, "post-remove"), "50-log", `echo "$@" >> `+hookLog)
+	removed := filepath.Join(root, "vkpurge-removed")
+	t.Setenv("VKPURGE_REMOVED", removed)
+	t.Setenv("KERNEL_BOOT_DIR", kernelBootDir)
+	t.Setenv("KERNEL_MODULES_DIR", kernelModulesDir)
+	fakeExecutable(t, tools, "vkpurge", `
+if [ "$1" = list ]; then
+  [ -f "$VKPURGE_REMOVED" ] || echo 6.1.90_1
+  exit 0
+fi
+if [ "$1" = rm ] && [ "$2" = 6.1.90_1 ]; then
+  : > "$VKPURGE_REMOVED"
+  /bin/rm -f "$KERNEL_BOOT_DIR/vmlinuz-$2" "$KERNEL_BOOT_DIR/initramfs-$2.img" "$KERNEL_BOOT_DIR/config-$2"
+  /bin/rm -rf "$KERNEL_MODULES_DIR/$2"
+  exit 0
+fi
+exit 2`)
 	yesFlag = true
 	t.Cleanup(func() { yesFlag = false })
 
-	removeKernels([]string{"6.12.1_1"})
+	out, _ := captureStdout(t, func() int { removeKernels([]string{"all"}); return 0 })
+	if _, err := os.Stat(filepath.Join(kernelBootDir, "vmlinuz-6.1.90_1")); !os.IsNotExist(err) {
+		t.Fatalf("vkpurge should remove its listed leftover; output: %s", out)
+	}
+	if _, err := os.Stat(filepath.Join(kernelModulesDir, "6.1.90_1")); !os.IsNotExist(err) {
+		t.Fatal("vkpurge should remove the leftover modules")
+	}
+	if _, err := os.Stat(filepath.Join(kernelBootDir, "vmlinuz-6.6.30_1")); err != nil {
+		t.Fatal("all must not remove a package-owned kernel")
+	}
+	if _, err := os.Stat(filepath.Join(tools, "xbps-remove.log")); !os.IsNotExist(err) {
+		t.Fatal("kernel removal must never invoke xbps-remove")
+	}
 	if _, err := os.Stat(filepath.Join(kernelBootDir, "vmlinuz-6.12.1_1")); err != nil {
 		t.Fatal("the running kernel must never be removed")
 	}
+}
+
+func TestRemoveKernelsSkipsVersionsNotListedByVkpurge(t *testing.T) {
+	fakeKernelTree(t, "6.1.90_1")
+	tools := fakeKernelTools(t, "6.12.1_1")
+	fakeExecutable(t, tools, "vkpurge", `[ "$1" = list ] && exit 0
+echo "$@" >> "$VKPURGE_CALL_LOG"
+exit 0`)
+	log := filepath.Join(t.TempDir(), "vkpurge.log")
+	t.Setenv("VKPURGE_CALL_LOG", log)
+	yesFlag = true
+	t.Cleanup(func() { yesFlag = false })
+
 	removeKernels([]string{"all"})
-	if _, err := os.Stat(filepath.Join(kernelBootDir, "vmlinuz-6.1.90_1")); !os.IsNotExist(err) {
-		t.Fatal("leftover kernel files should be gone")
+	if _, err := os.Stat(filepath.Join(kernelBootDir, "vmlinuz-6.1.90_1")); err != nil {
+		t.Fatal("a disk-only leftover must remain untouched when vkpurge does not list it")
 	}
-	if _, err := os.Stat(filepath.Join(kernelModulesDir, "6.1.90_1")); !os.IsNotExist(err) {
-		t.Fatal("leftover modules should be gone")
+	if _, err := os.Stat(log); !os.IsNotExist(err) {
+		t.Fatal("FPM must not call vkpurge rm for a version absent from vkpurge list")
 	}
-	if _, err := os.Stat(filepath.Join(kernelBootDir, "vmlinuz-6.6.30_1")); err != nil {
-		t.Fatal("'all' must not touch kernels owned by a package")
+}
+
+func TestRemoveKernelsRequiresVkpurge(t *testing.T) {
+	fakeKernelTree(t, "6.1.90_1")
+	fakeKernelTools(t, "6.12.1_1")
+	yesFlag = true
+	t.Cleanup(func() { yesFlag = false })
+
+	removeKernels([]string{"6.1.90_1"})
+	if _, err := os.Stat(filepath.Join(kernelBootDir, "vmlinuz-6.1.90_1")); err != nil {
+		t.Fatal("a kernel must remain untouched when vkpurge is unavailable")
 	}
-	if data, _ := os.ReadFile(hookLog); !strings.Contains(string(data), "linux6.1 6.1.90_1") {
-		t.Fatalf("post-remove hook not run with package and version: %q", data)
+}
+
+func TestListKernelsHidesVersionsNotManagedByVkpurge(t *testing.T) {
+	fakeKernelTree(t, "6.1.90_1")
+	tools := fakeKernelTools(t, "6.12.1_1")
+	fakeExecutable(t, tools, "vkpurge", `[ "$1" = list ] && exit 0
+exit 2`)
+	out, _ := captureStdout(t, func() int { listKernels(); return 0 })
+	if strings.Contains(out, "6.1.90_1") || strings.Contains(out, tr("lbl_kernel_removable")) {
+		t.Fatalf("kernel not managed by vkpurge must not appear in the list: %s", out)
 	}
-	removeKernels([]string{"6.6.30_1"})
-	if data, _ := os.ReadFile(filepath.Join(tools, "xbps-remove.log")); !strings.Contains(string(data), "-y linux6.6") {
-		t.Fatalf("package-owned kernel must go through xbps-remove: %q", data)
+}
+
+func TestRemoveKernelsRejectsVkpurgeFalseSuccess(t *testing.T) {
+	fakeKernelTree(t, "6.1.90_1")
+	tools := fakeKernelTools(t, "6.12.1_1")
+	fakeExecutable(t, tools, "vkpurge", `[ "$1" = list ] && { echo 6.1.90_1; exit 0; }
+exit 0`)
+	yesFlag = true
+	t.Cleanup(func() { yesFlag = false })
+
+	out, _ := captureStdout(t, func() int { removeKernels([]string{"6.1.90_1"}); return 0 })
+	if strings.Contains(out, tr("ok_kernels_removed")) {
+		t.Fatalf("FPM must not report success while the kernel remains: %s", out)
+	}
+	if _, err := os.Stat(filepath.Join(kernelBootDir, "vmlinuz-6.1.90_1")); err != nil {
+		t.Fatal("the false-success vkpurge test must leave the disk inventory unchanged")
 	}
 }

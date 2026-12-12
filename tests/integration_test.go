@@ -28,7 +28,7 @@ func TestCLIEntrypointVersionAndHelp(t *testing.T) {
 		version.Env = append(os.Environ(), "LANG=C", "LC_ALL=C")
 		if output, err := version.CombinedOutput(); err != nil {
 			t.Fatalf("run %s: %v\n%s", flag, err, output)
-		} else if strings.TrimSpace(string(output)) != "FPM 2.2" {
+		} else if strings.TrimSpace(string(output)) != "FPM 2.3" {
 			t.Fatalf("unexpected version output for %s: %s", flag, output)
 		}
 	}
