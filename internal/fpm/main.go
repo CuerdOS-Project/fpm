@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-const version = "2.2"
+const version = "2.3"
 
 func usage(prog string) {
 	type row struct{ usage, key string }

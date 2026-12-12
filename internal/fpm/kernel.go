@@ -1,11 +1,8 @@
 package fpm
 
 import (
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -13,15 +10,13 @@ import (
 )
 
 // Kernel management for Void Linux. The inventory is read directly from
-// /boot, /usr/lib/modules and XBPS, so vkpurge(8) is not required. A kernel
-// owned by an installed linuxX.Y package is removed with xbps-remove; a
-// leftover from an older version of a package is purged with vkpurge when it
-// is installed, or natively otherwise. The running kernel is never removed.
+// /boot, /usr/lib/modules and XBPS. Removal is deliberately delegated only
+// to vkpurge(8): FPM never removes kernel packages or deletes kernel files
+// itself. The running kernel is never removed.
 
 var (
 	kernelBootDir    = "/boot"
 	kernelModulesDir = "/usr/lib/modules"
-	kernelHooksDir   = "/etc/kernel.d"
 )
 
 var (
@@ -151,6 +146,34 @@ func listKernelEntries() ([]kernelEntry, bool) {
 	return entries, true
 }
 
+// vkpurgeList returns only versions explicitly managed by vkpurge. A failed
+// or malformed listing is treated as unavailable, never as permission to act.
+func vkpurgeList() ([]string, bool) {
+	if !cmdExists("vkpurge") {
+		return nil, false
+	}
+	result := runCmd([]string{"vkpurge", "list"}, true)
+	if result.Code != 0 {
+		return nil, false
+	}
+	versions := []string{}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(result.Stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if !kernelVersionPattern.MatchString(line) {
+			return nil, false
+		}
+		if !seen[line] {
+			seen[line] = true
+			versions = append(versions, line)
+		}
+	}
+	return versions, true
+}
+
 func listKernels() {
 	running := runningKernelVersion()
 	entries, ok := listKernelEntries()
@@ -158,17 +181,19 @@ func listKernels() {
 		dErr("%s", tr("err_kernel_list_failed"))
 		return
 	}
+	vkpurgeVersions, vkpurgeOK := vkpurgeList()
 	dHeader("%s", tr("hdr_kernels"))
 	if running != "" {
 		fmt.Printf("  %s%s%s  %s\n", green, running, reset, tr("lbl_kernel_running"))
 	}
 	leftovers := 0
 	for _, entry := range entries {
-		switch {
-		case entry.Running:
-		case entry.Package != "":
+		if entry.Running || !vkpurgeOK || !containsKernelVersion(vkpurgeVersions, entry.Version) {
+			continue
+		}
+		if entry.Package != "" {
 			fmt.Printf("  %s  %s\n", entry.Version, fmt.Sprintf(tr("lbl_kernel_package"), entry.Package))
-		default:
+		} else {
 			fmt.Printf("  %s  %s\n", entry.Version, tr("lbl_kernel_removable"))
 			leftovers++
 		}
@@ -178,52 +203,41 @@ func listKernels() {
 	}
 }
 
-func runKernelHooks(stage, pkg, version string) {
-	dir := filepath.Join(kernelHooksDir, stage)
-	items, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, item := range items {
-		path := filepath.Join(dir, item.Name())
-		if info, err := os.Stat(path); err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
-			continue
-		}
-		if runCmd([]string{path, pkg, version}, false).Code != 0 {
-			dWarn(tr("warn_kernel_hook_failed"), item.Name())
+func containsKernelVersion(versions []string, target string) bool {
+	for _, version := range versions {
+		if version == target {
+			return true
 		}
 	}
-}
-
-// purgeKernelFiles removes the files vkpurge would, running the same
-// /etc/kernel.d hooks so initramfs and bootloader entries stay consistent.
-func purgeKernelFiles(version string) bool {
-	pkg := kernelPackageName(version)
-	runKernelHooks("pre-remove", pkg, version)
-	ok := true
-	for _, prefix := range []string{"config", "initramfs", "System.map", "vmlinux", "vmlinuz"} {
-		for _, suffix := range []string{"", ".img"} {
-			path := filepath.Join(kernelBootDir, prefix+"-"+version+suffix)
-			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				ok = false
-			}
-		}
-	}
-	if err := os.RemoveAll(filepath.Join(kernelModulesDir, version)); err != nil {
-		ok = false
-	}
-	runKernelHooks("post-remove", pkg, version)
-	return ok
+	return false
 }
 
 func removeKernelEntry(entry kernelEntry) bool {
-	switch {
-	case entry.Package != "":
-		return runCmd([]string{"xbps-remove", "-y", entry.Package}, false).Code == 0
-	case cmdExists("vkpurge"):
-		return runCmd([]string{"vkpurge", "rm", entry.Version}, false).Code == 0
+	if entry.Running || entry.Package != "" || !cmdExists("vkpurge") {
+		return false
 	}
-	return purgeKernelFiles(entry.Version)
+	before, ok := vkpurgeList()
+	if !ok || !containsKernelVersion(before, entry.Version) {
+		return false
+	}
+	if runCmd([]string{"vkpurge", "rm", entry.Version}, false).Code != 0 {
+		return false
+	}
+	// vkpurge returning zero is not enough: confirm removal in both inventories.
+	after, ok := vkpurgeList()
+	if !ok || containsKernelVersion(after, entry.Version) {
+		return false
+	}
+	remaining, ok := listKernelEntries()
+	if !ok {
+		return false
+	}
+	for _, item := range remaining {
+		if item.Version == entry.Version {
+			return false
+		}
+	}
+	return true
 }
 
 func removeKernels(targets []string) {
@@ -241,6 +255,15 @@ func removeKernels(targets []string) {
 			return
 		}
 	}
+	if !cmdExists("vkpurge") {
+		dErr("%s", tr("err_vkpurge_not_found"))
+		return
+	}
+	vkpurgeVersions, ok := vkpurgeList()
+	if !ok {
+		dErr("%s", tr("err_kernel_list_failed"))
+		return
+	}
 	entries, ok := listKernelEntries()
 	if !ok {
 		dErr("%s", tr("err_kernel_list_failed"))
@@ -249,7 +272,8 @@ func removeKernels(targets []string) {
 	var selected []kernelEntry
 	if targets[0] == "all" {
 		for _, entry := range entries {
-			if entry.removable() && entry.Package == "" {
+			if entry.removable() && entry.Package == "" &&
+				containsKernelVersion(vkpurgeVersions, entry.Version) {
 				selected = append(selected, entry)
 			}
 		}
@@ -272,6 +296,9 @@ func removeKernels(targets []string) {
 				return
 			case !entries[index].removable():
 				dErr(tr("err_kernel_running"), target)
+				return
+			case entries[index].Package != "" || !containsKernelVersion(vkpurgeVersions, target):
+				dErr(tr("err_kernel_not_purgeable"), target)
 				return
 			case !chosen[target]:
 				chosen[target] = true
@@ -329,16 +356,26 @@ func plutoKernels(args []string) int {
 		return plutoError(plutoVersion2, "kernels", "kernel_query_failed", 1)
 	}
 	running := runningKernelVersion()
+	vkpurgeVersions, vkpurgeOK := vkpurgeList()
+	if !vkpurgeOK {
+		vkpurgeVersions = nil
+	}
+	count := 0
 	for _, entry := range entries {
+		if !entry.Running && !containsKernelVersion(vkpurgeVersions, entry.Version) {
+			continue
+		}
 		if err := plutoEmitVersion(plutoVersion2, "kernels.result", map[string]any{
-			"version": entry.Version, "running": entry.Running, "removable": entry.removable(),
-			"package": entry.Package, "leftover": entry.Package == "",
+			"version": entry.Version, "running": entry.Running,
+			"removable": entry.removable() && entry.Package == "" && containsKernelVersion(vkpurgeVersions, entry.Version),
+			"package":   entry.Package, "leftover": entry.Package == "",
 		}, nil, ""); err != nil {
 			return 1
 		}
+		count++
 	}
 	_ = plutoEmitVersion(plutoVersion2, "kernels.done", map[string]any{
-		"ok": true, "count": len(entries), "running": running,
+		"ok": true, "count": count, "running": running,
 	}, plutoBool(true), "")
 	return 0
 }

@@ -1,4 +1,4 @@
-# fpm Go Edition — 2.2
+# fpm Go Edition — 2.3
 
 Esta carpeta contiene la migración de FPM desde C a Go. El objetivo es conservar la interfaz de comandos y mejorar la mantenibilidad, la seguridad de memoria y el control explícito de las operaciones destructivas con otra eficiencia.
 
@@ -217,17 +217,17 @@ fpm completion fish > ~/.config/fish/completions/fpm.fish
 
 ## Kernels
 
-Solo Void Linux. El inventario se lee de `/boot`, `/usr/lib/modules` y XBPS, así que **no requiere `vkpurge`**. Cada kernel se marca como en uso, perteneciente a un paquete `linuxX.Y` o sobrante (versión antigua de un paquete ya actualizado).
+Solo Void Linux. El inventario se obtiene de `/boot`, `/usr/lib/modules` y XBPS, pero el listado muestra únicamente el kernel en uso y versiones reconocidas por `vkpurge list`; las demás versiones no aparecen.
 
 ```text
 fpm kernel                      # = fpm kernel list
 fpm kernel list                 # kernel en uso, kernels de paquete y sobrantes
 fpm kernel current              # versión del kernel en uso (uname -r)
-sudo fpm kernel rm <versión...> # sobrante: vkpurge rm (o nativo); de paquete: xbps-remove linuxX.Y
-sudo fpm kernel rm all          # todos los sobrantes (no toca kernels de paquetes)
+sudo fpm kernel rm <versión...> # solo versiones sobrantes registradas por vkpurge
+sudo fpm kernel rm all          # todas las versiones sobrantes que liste vkpurge
 ```
 
-`fpm kernels` es un alias. El kernel en uso nunca se elimina, las versiones se validan (`6.6.30_1` o `all`) y se pide confirmación salvo que se pase `-y`/`--yes`. Sin `vkpurge`, los sobrantes se eliminan de forma nativa (`/boot/{vmlinuz,initramfs,config,System.map}-<versión>` y `/usr/lib/modules/<versión>`) ejecutando los hooks de `/etc/kernel.d/{pre,post}-remove` con el paquete (`linuxX.Y`) y la versión como argumentos. `list` y `current` no requieren privilegios; `rm` se eleva como el resto de operaciones de escritura.
+`fpm kernels` es un alias. El kernel en uso nunca se elimina, las versiones se validan (`6.6.30_1` o `all`) y se pide confirmación salvo que se pase `-y`/`--yes`. La eliminación se realiza exclusivamente con `vkpurge rm`: FPM no usa `xbps-remove`, no borra archivos ni ejecuta hooks como alternativa. Si falta `vkpurge`, o la versión no aparece en `vkpurge list`, no se elimina. Después de cada intento se comprueba que la versión ya no figure en la lista de `vkpurge` ni en el inventario de disco. Las versiones que `vkpurge` no administra se ocultan en el listado de kernels. `list` y `current` no requieren privilegios; `rm` se eleva como el resto de operaciones de escritura.
 
 ## Uso Flatpak y remotos
 
@@ -329,7 +329,7 @@ La lógica continúa usando los ejecutables oficiales `xbps-*` y `flatpak`; no i
 
 ## Diferencias y límites conocidos
 
-Esta versión se identifica como `2.2` (estable; fuera de beta). **Cambio de protocolo:** el protocolo de comunicación NISSA fue reemplazado por PLUTO (mismas señales y semántica; el comando pasa de `fpm nissa` a `fpm pluto` y el campo `protocol` de `NISSA` a `PLUTO`), por lo que requiere Yel-Soft 1.3 o posterior. AM conserva tamaño real de descargas AppImage en bytes, expone metadatos e icono oficial en PLUTO v2 y, con `FPM_AIMG_EVENTS=1`, emite eventos JSON de progreso/instalación para operaciones delegadas de instalación y actualización. Integra los resultados de am-FUSION en `fpm search` y PLUTO v2 con etiquetas de gestor, y permite instalar resultados AM seleccionados desde la búsqueda interactiva. Mantiene `fpm aimg` como interfaz AppImage y el bootstrap verificado con AM-INSTALLER 10.6; los inventarios locales y AM comparten una sola SQLite de FPM. Los errores del CLI retornan códigos no cero y el frontend AM/AppMan elegido al instalar `am-FUSION` queda guardado: AppMan (modo de usuario) se prefiere por defecto para operaciones GUI, evitando seleccionar accidentalmente el AM global que puede solicitar `sudo`. `fpm am ...` se conserva como alias. Además, `fpm update` sincroniza los índices y lista automáticamente los paquetes pendientes (consulta de solo lectura) y `fpm upgrade` aplica las actualizaciones. `fpm repos` inspecciona repositorios XBPS registrados y permite habilitar subrepositorios oficiales. Los resultados de XBPS, Flatpak y el inventario de AM se interpretan a partir de sus salidas textuales o tabulares; si las herramientas cambian sus formatos, los parseadores deberán actualizarse.
+Esta versión se identifica como `2.3` (estable; fuera de beta). **Cambio de protocolo:** el protocolo de comunicación NISSA fue reemplazado por PLUTO (mismas señales y semántica; el comando pasa de `fpm nissa` a `fpm pluto` y el campo `protocol` de `NISSA` a `PLUTO`), por lo que requiere Yel-Soft 1.3 o posterior. AM conserva tamaño real de descargas AppImage en bytes, expone metadatos e icono oficial en PLUTO v2 y, con `FPM_AIMG_EVENTS=1`, emite eventos JSON de progreso/instalación para operaciones delegadas de instalación y actualización. Integra los resultados de am-FUSION en `fpm search` y PLUTO v2 con etiquetas de gestor, y permite instalar resultados AM seleccionados desde la búsqueda interactiva. Mantiene `fpm aimg` como interfaz AppImage y el bootstrap verificado con AM-INSTALLER 10.6; los inventarios locales y AM comparten una sola SQLite de FPM. Los errores del CLI retornan códigos no cero y el frontend AM/AppMan elegido al instalar `am-FUSION` queda guardado: AppMan (modo de usuario) se prefiere por defecto para operaciones GUI, evitando seleccionar accidentalmente el AM global que puede solicitar `sudo`. `fpm am ...` se conserva como alias. Además, `fpm update` sincroniza los índices y lista automáticamente los paquetes pendientes (consulta de solo lectura) y `fpm upgrade` aplica las actualizaciones. `fpm repos` inspecciona repositorios XBPS registrados y permite habilitar subrepositorios oficiales. Los resultados de XBPS, Flatpak y el inventario de AM se interpretan a partir de sus salidas textuales o tabulares; si las herramientas cambian sus formatos, los parseadores deberán actualizarse.
 
 Antes de reemplazar la versión C en producción, conviene probar las operaciones destructivas en una instalación Void Linux de prueba y comparar sus salidas con la versión original para cada comando.
 
